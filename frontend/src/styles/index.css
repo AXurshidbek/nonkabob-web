@@ -1,0 +1,81 @@
+@import "tailwindcss";
+@import "@fontsource-variable/plus-jakarta-sans";
+@import "@fontsource/ibm-plex-mono/400.css";
+@import "@fontsource/ibm-plex-mono/500.css";
+@import "@fontsource/ibm-plex-mono/600.css";
+
+/* Design tokens derived from the Caravan Kitchen Stitch references. */
+@theme {
+  --font-sans: "Plus Jakarta Sans Variable", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, monospace;
+
+  --color-brand-950: #072627;
+  --color-brand-900: #0e3b3d;
+  --color-brand-800: #134a4c;
+  --color-brand-700: #1b5c5e;
+  --color-brand-100: #dcebea;
+  --color-brand-50: #eef6f5;
+
+  --color-accent-700: #9a330d;
+  --color-accent-600: #b5400f;
+  --color-accent-100: #fbe6dc;
+  --color-accent-50: #fdf3ee;
+
+  --color-canvas: #f4f5f6;
+  --color-surface: #ffffff;
+  --color-line: #e3e6e8;
+  --color-line-strong: #cfd4d8;
+  --color-ink: #121a1c;
+  --color-ink-2: #3c4649;
+  --color-muted: #6b7478;
+
+  --color-info-50: #eaf2fe;
+  --color-info-600: #2f6fd1;
+  --color-warn-50: #fdf4dd;
+  --color-warn-600: #b7791f;
+  --color-ok-50: #e6f4ea;
+  --color-ok-600: #23804a;
+  --color-ok-700: #1c6b3d;
+  --color-danger-50: #fdecec;
+  --color-danger-600: #c53030;
+
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 8px;
+  --radius-xl: 12px;
+
+  --shadow-card: 0 1px 2px rgb(16 24 40 / 0.04), 0 1px 3px rgb(16 24 40 / 0.06);
+  --shadow-pop: 0 12px 32px -8px rgb(16 24 40 / 0.18), 0 2px 6px rgb(16 24 40 / 0.06);
+
+  --breakpoint-xs: 380px;
+  --breakpoint-3xl: 1800px;
+}
+
+@layer base {
+  html {
+    -webkit-tap-highlight-color: transparent;
+  }
+  body {
+    @apply bg-canvas font-sans text-ink antialiased;
+  }
+  :focus-visible {
+    @apply outline-2 outline-offset-2 outline-brand-700;
+  }
+}
+
+@utility num {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.01em;
+}
+
+@utility scrollbar-thin {
+  scrollbar-width: thin;
+  scrollbar-color: var(--color-line-strong) transparent;
+}
+
+@media print {
+  .no-print {
+    display: none !important;
+  }
+}
