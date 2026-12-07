@@ -13,7 +13,7 @@ api = [
     path("", include("apps.finance.urls")),
     path("", include("apps.inventory.urls")),
     path("", include("apps.reports.urls")),
-    path("", include("apps.public.urls")),
+    path("", include("apps.storefront.urls")),
 ]
 
 urlpatterns = [

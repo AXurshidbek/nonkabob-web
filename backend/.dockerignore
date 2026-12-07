@@ -1,0 +1,19 @@
+# Keep the build context to source code only.
+.venv/
+**/__pycache__/
+**/*.pyc
+.pytest_cache/
+.ruff_cache/
+.env
+.env.*
+!.env.example
+db.sqlite3
+*.sqlite3
+media/
+staticfiles/
+tests/
+**/tests/
+.git/
+.gitignore
+.dockerignore
+Dockerfile

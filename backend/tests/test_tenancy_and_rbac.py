@@ -154,3 +154,30 @@ def test_login_and_me(world):
     assert c.get("/api/v1/auth/me/").status_code == 200
     bad = APIClient().post("/api/v1/auth/login/", {"username": "caravan-owner", "password": "nope"}, format="json")
     assert bad.status_code == 401
+
+
+def test_run_scheduled_tasks_command(world):
+    from io import StringIO
+
+    from django.core.management import call_command
+
+    out = StringIO()
+    call_command("run_scheduled_tasks", stdout=out)
+    assert "low-stock-scan:" in out.getvalue() and "expire-idle-table-sessions:" in out.getvalue()
+
+
+def test_create_restaurant_command(db, monkeypatch):
+    from django.core.management import call_command
+    from django.core.management.base import CommandError
+
+    from apps.accounts.models import Employee
+    from apps.core.models import Restaurant
+
+    with pytest.raises(CommandError):
+        call_command("create_restaurant", name="Lagman House", owner_username="boss")
+    monkeypatch.setenv("OWNER_PASSWORD", "Str0ng-owner-pass!")
+    call_command("create_restaurant", name="Lagman House", owner_username="boss")
+    restaurant = Restaurant.objects.get(slug="lagman-house")
+    owner = Employee.objects.get(restaurant=restaurant, user__username="boss")
+    assert owner.roles.filter(is_owner=True).exists()
+    assert owner.user.check_password("Str0ng-owner-pass!")

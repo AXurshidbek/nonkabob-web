@@ -49,6 +49,10 @@ All configuration comes from environment variables. The backend reads `backend/.
 | `PUBLIC_APP_URL` | `http://localhost:5173` | Base URL encoded into table QR codes. |
 | `CORS_ALLOWED_ORIGINS`, `DJANGO_CSRF_TRUSTED_ORIGINS` | | |
 | `MEDIA_ROOT`, `DJANGO_TIME_ZONE` (`Asia/Tashkent`), `DB_CONN_MAX_AGE` | | |
+| `GS_BUCKET_NAME` | unset | Stores uploads in Google Cloud Storage. Required on Cloud Run. |
+| `CELERY_TASK_ALWAYS_EAGER` | on unless a Redis/AMQP broker is set | Set `true` when no Celery worker runs, e.g. on Cloud Run. |
+| `WEBSOCKET_ALLOWED_ORIGINS` | — | Extra WebSocket origins. `ALLOWED_HOSTS` and `CORS_ALLOWED_ORIGINS` are already allowed. |
+| `SECURE_SSL_REDIRECT`, `SECURE_HSTS_SECONDS` | off | HTTPS hardening; enable once the domain is HTTPS-only. |
 | `VITE_BACKEND_URL` (frontend) | `http://127.0.0.1:8000` | Target of the dev proxy for `/api`, `/media` and `/ws`. |
 | `VITE_DEFAULT_RESTAURANT` (frontend) | `caravan-kitchen` | Restaurant shown on `/` when the host is not a verified custom domain. |
 
@@ -129,6 +133,108 @@ Staff and guest language preferences are stored separately (`rms-staff-lang` and
 | Reports | `reports/dashboard`, `reports/sales`, `reports/products`, `reports/payments`, `reports/inventory`, `reports/employees` |
 | Settings | `settings/restaurant`, `settings/general`, `settings/modules`, `settings/branches`, `settings/domains`, `settings/audit-logs`, `website/gallery`, `notifications` |
 | Public | `public/resolve-domain`, `public/r/<slug>/` (`menu`, `orders`, `orders/<uuid>`), `public/qr/<token>/` (`join`, `menu`, `orders`, `bill`, `call`) |
+
+## Deploying the backend to Google Cloud Run
+
+`backend/Dockerfile` builds a single image. The command passed to the container selects its role (see `backend/docker-entrypoint.sh`):
+
+| Role | What it runs | Use on Cloud Run as |
+|---|---|---|
+| `web` (default) | daphne on `$PORT`: HTTP API, WebSockets, static files | Service |
+| `migrate` | `manage.py migrate` | Job, run on every release |
+| `scheduled-tasks` | Low-stock scan and idle table-session expiry, once | Job, triggered by Cloud Scheduler |
+| `manage <args>` | Any management command, e.g. `create_restaurant` | Job, run once |
+| `worker`, `beat` | Celery | Only if you run a Celery worker elsewhere; not needed on Cloud Run |
+
+### What Cloud Run needs from the environment
+
+- **Cloud SQL for PostgreSQL**, connected through the Cloud SQL socket.
+- **A Cloud Storage bucket** for uploaded images. The container's disk is wiped on every restart, so set `GS_BUCKET_NAME`. Images are served as public object URLs, so the bucket needs public read access.
+- **Memorystore for Redis** (recommended). Without it, each Cloud Run instance has its own in-memory channel layer. Live updates would then only reach clients connected to the same instance, which works reliably only with `--max-instances 1`.
+- **`CELERY_TASK_ALWAYS_EAGER=true`.** Cloud Run runs no Celery worker, so background tasks run inside the request. The periodic tasks run from the `scheduled-tasks` job.
+
+### Commands
+
+```bash
+PROJECT=your-project-id
+REGION=europe-west1
+IMAGE=$REGION-docker.pkg.dev/$PROJECT/rms/backend:$(git rev-parse --short HEAD)
+SQL_INSTANCE=$PROJECT:$REGION:rms-db
+BUCKET=$PROJECT-rms-media
+SA=rms-backend@$PROJECT.iam.gserviceaccount.com
+
+# 1. One-time setup
+gcloud services enable run.googleapis.com sqladmin.googleapis.com artifactregistry.googleapis.com \
+  cloudbuild.googleapis.com secretmanager.googleapis.com cloudscheduler.googleapis.com redis.googleapis.com
+gcloud artifacts repositories create rms --repository-format=docker --location=$REGION
+gcloud iam service-accounts create rms-backend
+gcloud projects add-iam-policy-binding $PROJECT --member=serviceAccount:$SA --role=roles/cloudsql.client
+gcloud projects add-iam-policy-binding $PROJECT --member=serviceAccount:$SA --role=roles/secretmanager.secretAccessor
+gcloud projects add-iam-policy-binding $PROJECT --member=serviceAccount:$SA --role=roles/run.invoker
+
+gcloud sql instances create rms-db --database-version=POSTGRES_16 --region=$REGION --tier=db-g1-small
+gcloud sql databases create rms --instance=rms-db
+gcloud sql users create rms --instance=rms-db --password='<db-password>'
+
+gcloud storage buckets create gs://$BUCKET --location=$REGION --uniform-bucket-level-access
+gcloud storage buckets add-iam-policy-binding gs://$BUCKET --member=allUsers --role=roles/storage.objectViewer
+gcloud storage buckets add-iam-policy-binding gs://$BUCKET --member=serviceAccount:$SA --role=roles/storage.objectAdmin
+
+# Secrets. The database URL uses the Cloud SQL unix socket; the socket path is percent-encoded as the host.
+python -c "import secrets; print(secrets.token_urlsafe(50))" | gcloud secrets create django-secret-key --data-file=-
+printf 'postgres://rms:<db-password>@%%2Fcloudsql%%2F%s/rms' "$SQL_INSTANCE" | gcloud secrets create database-url --data-file=-
+
+# 2. Build the image (run from the repository root)
+gcloud builds submit backend --tag $IMAGE
+```
+
+Create `cloudrun.env.yaml`. It holds no secrets; secrets come from Secret Manager:
+
+```yaml
+DJANGO_DEBUG: "false"
+DJANGO_ALLOWED_HOSTS: "rms-backend-xxxxx.a.run.app,api.example.com"   # Cloud Run URL host (+ custom domain)
+DJANGO_CSRF_TRUSTED_ORIGINS: "https://rms-backend-xxxxx.a.run.app"
+CORS_ALLOWED_ORIGINS: "https://your-frontend.example.com"             # also allowed to open WebSockets
+PUBLIC_APP_URL: "https://your-frontend.example.com"                   # printed into table QR codes
+GS_BUCKET_NAME: "your-project-id-rms-media"
+CELERY_TASK_ALWAYS_EAGER: "true"
+# REDIS_URL: "redis://10.0.0.3:6379/0"                                # Memorystore private IP
+```
+
+The Cloud Run URL only exists after the first deploy. Deploy once, put the host into `DJANGO_ALLOWED_HOSTS`, and deploy again.
+
+```bash
+COMMON="--region=$REGION --service-account=$SA --set-cloudsql-instances=$SQL_INSTANCE \
+  --set-secrets=DJANGO_SECRET_KEY=django-secret-key:latest,DATABASE_URL=database-url:latest \
+  --env-vars-file=cloudrun.env.yaml"
+
+# 3. Migrations: create once, then run on every release after updating the image
+gcloud run jobs create rms-migrate --image=$IMAGE --args=migrate $COMMON
+gcloud run jobs update rms-migrate --image=$IMAGE --region=$REGION && \
+  gcloud run jobs execute rms-migrate --region=$REGION --wait
+
+# 4. Web service. A 3600 s timeout keeps WebSockets open up to an hour; clients reconnect after that.
+gcloud run deploy rms-backend --image=$IMAGE $COMMON --port=8080 --allow-unauthenticated \
+  --timeout=3600 --session-affinity --cpu=1 --memory=512Mi --min-instances=1
+#   With Memorystore, add: --network=default --subnet=default --vpc-egress=private-ranges-only
+
+# 5. Periodic tasks every 15 minutes
+gcloud run jobs create rms-scheduled --image=$IMAGE --args=scheduled-tasks $COMMON
+gcloud scheduler jobs create http rms-scheduled --location=$REGION --schedule="*/15 * * * *" \
+  --uri="https://run.googleapis.com/v2/projects/$PROJECT/locations/$REGION/jobs/rms-scheduled:run" \
+  --http-method=POST --oauth-service-account-email=$SA
+
+# 6. First restaurant and owner. The password is read from a secret, never from arguments.
+printf '%s' '<owner-password>' | gcloud secrets create owner-password --data-file=-
+gcloud run jobs create rms-create-restaurant --image=$IMAGE $COMMON \
+  --update-secrets=OWNER_PASSWORD=owner-password:latest \
+  --args="manage,create_restaurant,--name,My Restaurant,--slug,my-restaurant,--owner-username,owner"
+gcloud run jobs execute rms-create-restaurant --region=$REGION --wait
+```
+
+Once the final domain is confirmed HTTPS-only, you can set `SECURE_SSL_REDIRECT=true` and `SECURE_HSTS_SECONDS` in the env file.
+
+When you deploy a new image, update `rms-scheduled` the same way as `rms-migrate` (`gcloud run jobs update … --image=$IMAGE`).
 
 ## Checks
 

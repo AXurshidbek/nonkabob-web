@@ -57,11 +57,12 @@ INSTALLED_APPS = [
     "apps.finance",
     "apps.inventory",
     "apps.reports",
-    "apps.public",
+    "apps.storefront",
 ]
 
 MIDDLEWARE = [
     "django.middleware.security.SecurityMiddleware",
+    "whitenoise.middleware.WhiteNoiseMiddleware",
     "corsheaders.middleware.CorsMiddleware",
     "django.contrib.sessions.middleware.SessionMiddleware",
     "django.middleware.locale.LocaleMiddleware",
@@ -96,7 +97,8 @@ TEMPLATES = [
 DATABASES = {
     "default": dj_database_url.config(
         default=f"sqlite:///{BASE_DIR / 'db.sqlite3'}",
-        conn_max_age=int(os.environ.get("DB_CONN_MAX_AGE", "60")),
+        # The app always runs under ASGI (daphne), where Django recommends non-persistent connections.
+        conn_max_age=int(os.environ.get("DB_CONN_MAX_AGE", "0")),
     )
 }
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
@@ -120,11 +122,38 @@ STATIC_URL = "static/"
 STATIC_ROOT = BASE_DIR / "staticfiles"
 MEDIA_URL = "/media/"
 MEDIA_ROOT = Path(os.environ.get("MEDIA_ROOT", BASE_DIR / "media"))
+
+# Uploaded files: local disk by default; Google Cloud Storage when GS_BUCKET_NAME is set
+# (required on Cloud Run, whose filesystem is ephemeral). Credentials come from the
+# runtime service account (Application Default Credentials); no key file is needed.
+GS_BUCKET_NAME = os.environ.get("GS_BUCKET_NAME", "")
+STORAGES = {
+    "default": {"BACKEND": "django.core.files.storage.FileSystemStorage"},
+    "staticfiles": {"BACKEND": "whitenoise.storage.CompressedManifestStaticFilesStorage"},
+}
+if GS_BUCKET_NAME:
+    STORAGES["default"] = {
+        "BACKEND": "storages.backends.gcloud.GoogleCloudStorage",
+        "OPTIONS": {
+            "bucket_name": GS_BUCKET_NAME,
+            "location": os.environ.get("GS_MEDIA_PREFIX", "media"),
+            # Menu photos, logos and gallery images are public content: serve plain object URLs
+            # from a bucket granted allUsers:objectViewer instead of signed URLs.
+            "querystring_auth": env_bool("GS_QUERYSTRING_AUTH", False),
+            "file_overwrite": False,
+        },
+    }
+if "pytest" in sys.modules:
+    # Tests run without `collectstatic`; skip the manifest and the startup scan of STATIC_ROOT.
+    STORAGES["staticfiles"] = {"BACKEND": "django.contrib.staticfiles.storage.StaticFilesStorage"}
+    WHITENOISE_AUTOREFRESH = True
 FILE_UPLOAD_MAX_MEMORY_SIZE = 5 * 1024 * 1024
 DATA_UPLOAD_MAX_MEMORY_SIZE = 10 * 1024 * 1024
 MAX_IMAGE_UPLOAD_BYTES = int(os.environ.get("MAX_IMAGE_UPLOAD_BYTES", 5 * 1024 * 1024))
 
 CORS_ALLOWED_ORIGINS = env_list("CORS_ALLOWED_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173")
+# Origins allowed to open WebSockets: the backend's own hosts plus the frontend origins.
+WEBSOCKET_ALLOWED_ORIGINS = [*ALLOWED_HOSTS, *CORS_ALLOWED_ORIGINS, *env_list("WEBSOCKET_ALLOWED_ORIGINS")]
 CORS_ALLOW_HEADERS = [
     "accept", "authorization", "content-type", "origin", "x-csrftoken",
     "x-requested-with", "x-restaurant", "idempotency-key", "x-guest-token", "accept-language",
@@ -173,6 +202,10 @@ SPECTACULAR_SETTINGS = {
     "ENUM_NAME_OVERRIDES": {
         "StationEnum": "apps.catalog.models.Station",
         "OrderStatusEnum": "apps.orders.models.OrderStatus",
+        "OrderTypeEnum": "apps.orders.models.OrderType",
+        "OrderSourceEnum": "apps.orders.models.OrderSource",
+        "WebsiteOrderTypeEnum": ["takeaway", "delivery"],
+        "StaffOrderSourceEnum": ["pos", "phone"],
     },
 }
 
@@ -191,9 +224,11 @@ else:
     CHANNEL_LAYERS = {"default": {"BACKEND": "channels.layers.InMemoryChannelLayer"}}
     CACHES = {"default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache"}}
 
-CELERY_BROKER_URL = REDIS_URL or "memory://"
-CELERY_RESULT_BACKEND = REDIS_URL or None
-CELERY_TASK_ALWAYS_EAGER = not REDIS_URL
+CELERY_BROKER_URL = os.environ.get("CELERY_BROKER_URL", REDIS_URL or "memory://")
+CELERY_RESULT_BACKEND = os.environ.get("CELERY_RESULT_BACKEND", REDIS_URL or None)
+# Without a running worker (e.g. Cloud Run), set CELERY_TASK_ALWAYS_EAGER=true so tasks run
+# in-process; periodic tasks then run through `manage.py run_scheduled_tasks`.
+CELERY_TASK_ALWAYS_EAGER = env_bool("CELERY_TASK_ALWAYS_EAGER", not CELERY_BROKER_URL.startswith(("redis", "amqp")))
 CELERY_TIMEZONE = TIME_ZONE
 CELERY_BEAT_SCHEDULE = {
     "low-stock-scan": {"task": "apps.inventory.tasks.scan_low_stock", "schedule": 60 * 30},
@@ -208,6 +243,11 @@ if not DEBUG:
     SESSION_COOKIE_SECURE = env_bool("SESSION_COOKIE_SECURE", True)
     CSRF_COOKIE_SECURE = env_bool("CSRF_COOKIE_SECURE", True)
     SECURE_CONTENT_TYPE_NOSNIFF = True
+    # Cloud Run and most load balancers already serve HTTPS only; enable these once the
+    # final domain is confirmed HTTPS-only (HSTS is cached by browsers and hard to undo).
+    SECURE_SSL_REDIRECT = env_bool("SECURE_SSL_REDIRECT", False)
+    SECURE_HSTS_SECONDS = int(os.environ.get("SECURE_HSTS_SECONDS", "0"))
+    SECURE_HSTS_INCLUDE_SUBDOMAINS = env_bool("SECURE_HSTS_INCLUDE_SUBDOMAINS", False)
 
 LOGGING = {
     "version": 1,

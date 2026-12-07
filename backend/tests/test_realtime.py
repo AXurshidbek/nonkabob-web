@@ -49,3 +49,18 @@ def test_socket_rejects_anonymous_and_bad_guest_tokens(world):
     assert not connected
     connected, _ = async_to_sync(_connect)(f"/ws/qr/{world.qr.token}/?guest=forged")
     assert not connected
+
+
+async def _connect_from(origin: bytes, token: str):
+    comm = WebsocketCommunicator(application, f"/ws/staff/?token={token}",
+                                 headers=[(b"host", b"api.example.test"), (b"origin", origin)])
+    connected, _ = await comm.connect()
+    await comm.disconnect()
+    return connected
+
+
+def test_staff_socket_origin_allowlist(world):
+    token = str(AccessToken.for_user(world.staff["chef"].user))
+    # The configured frontend origin (CORS_ALLOWED_ORIGINS) may connect; unknown sites may not.
+    assert async_to_sync(_connect_from)(b"http://localhost:5173", token)
+    assert not async_to_sync(_connect_from)(b"https://evil.example", token)

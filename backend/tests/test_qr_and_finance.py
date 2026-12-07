@@ -264,7 +264,7 @@ def test_website_order_flow(world):
 def test_qr_order_rate_limited(world, settings):
     from django.core.cache import cache
 
-    from apps.public.throttles import QROrderThrottle
+    from apps.storefront.throttles import QROrderThrottle
 
     cache.clear()
     QROrderThrottle.THROTTLE_RATES = {**QROrderThrottle.THROTTLE_RATES, "qr_order": "3/min"}
